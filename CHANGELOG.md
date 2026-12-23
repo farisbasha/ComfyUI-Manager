@@ -127,6 +127,27 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ### Fixed
 
+- The Snapshot Manager of the legacy UI tells the outcome of an action in a
+  message of the Manager when the list of snapshots cannot be read again
+  after it. The page reads the list again after **Save snapshot**, **Remove**
+  and **Restore**. When that read failed, the page said nothing: a snapshot
+  that was saved showed neither `Current snapshot saved.` nor a message, a
+  snapshot that was removed stayed in the list, and a restore that was
+  scheduled did not ask for the restart. After a save or a removal the
+  message is now **Snapshot saved** or **Snapshot removed**, as a warning: it
+  says that the list could not be read again and why, and the Snapshot Manager
+  closes, as it does when the list cannot be read at its opening. An action
+  that failed shows its own reason, as before, and the list stays as it was.
+  When the server answers the read of the list with an error, the message
+  gives that answer as the reason.
+
+- A restore that is scheduled says so in the message **Snapshot restore
+  scheduled**, with the name of the snapshot and **Restart** beside **Close**,
+  as an install by Git URL or of pip packages does. The Snapshot Manager wrote
+  a sentence under its list with a RESTART button in the middle of it. On
+  Comfy Desktop that button restarted the app and then raised an error in the
+  page.
+
 - A request that removes or restores a snapshot, or reads a batch history,
   gives its name, and a batch of the legacy UI gives the name its history is
   saved under. The name is taken when the file it names is in the folder of
