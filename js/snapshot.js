@@ -1,13 +1,12 @@
 import { api } from "../../scripts/api.js"
 import { ComfyDialog, $el } from "../../scripts/ui.js";
-import { manager_instance, rebootAPI, show_message, handle403Response, failureReason, loadCss, sanitizeHTML, askAfterRestart } from  "./common.js";
+import { manager_instance, show_message, handle403Response, failureReason, loadCss, sanitizeHTML } from  "./common.js";
 import { buildGuiFrame } from "./comfyui-gui-builder.js";
 
 loadCss("./snapshot.css");
 
 async function restore_snapshot(target) {
 	if(SnapshotManager.instance) {
-		let success = false;
 		try {
 			const response = await api.fetchApi('/snapshot/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target: target }), cache: "no-store" });
 
@@ -21,8 +20,7 @@ async function restore_snapshot(target) {
 				return false;
 			}
 
-			success = true;
-			askAfterRestart();
+			show_message({ kind: "done", title: "Snapshot restore scheduled", text: "The snapshot is restored when ComfyUI starts again.", lists: [{ items: [target] }], restart: "Restart ComfyUI to restore it." });
 			return true;
 		}
 		catch(exception) {
@@ -31,15 +29,13 @@ async function restore_snapshot(target) {
 		}
 		finally {
 			await SnapshotManager.instance.invalidateControl();
-			if(success) {
-				SnapshotManager.instance.updateMessage("<BR>To apply the snapshot, please <button id='cm-reboot-button2' class='cm-ui-button'>RESTART</button> ComfyUI. And refresh browser.", 'cm-reboot-button2');
-			}
 		}
 	}
 }
 
 async function remove_snapshot(target) {
 	if(SnapshotManager.instance) {
+		let removed = false;
 		try {
 			const response = await api.fetchApi('/snapshot/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ target: target }), cache: "no-store" });
 
@@ -53,6 +49,7 @@ async function remove_snapshot(target) {
 				return false;
 			}
 
+			removed = true;
 			return true;
 		}
 		catch(exception) {
@@ -60,7 +57,10 @@ async function remove_snapshot(target) {
 			return false;
 		}
 		finally {
-			await SnapshotManager.instance.invalidateControl();
+			const reason = await SnapshotManager.instance.invalidateControl();
+			if(reason && removed) {
+				SnapshotManager.instance.doneWithoutList("Snapshot removed", reason, [{ items: [target] }]);
+			}
 		}
 	}
 }
@@ -82,15 +82,28 @@ async function save_current_snapshot() {
 		SnapshotManager.instance.updateMessage("<BR>");
 	}
 	else {
-		await SnapshotManager.instance.invalidateControl();
-		SnapshotManager.instance.updateMessage("<BR>Current snapshot saved.");
+		const reason = await SnapshotManager.instance.invalidateControl();
+		if(reason) {
+			SnapshotManager.instance.doneWithoutList("Snapshot saved", reason);
+		}
+		else {
+			SnapshotManager.instance.updateMessage("<BR>Current snapshot saved.");
+		}
 	}
 }
 
+// The snapshots that the server lists, or the reason why the list cannot be read.
 async function getSnapshotList() {
-	const response = await api.fetchApi(`/snapshot/getlist`);
-	const data = await response.json();
-	return data;
+	try {
+		const response = await api.fetchApi(`/snapshot/getlist`);
+		if(!response.ok) {
+			return { reason: await failureReason(response) };
+		}
+		return await response.json();
+	}
+	catch(exception) {
+		return { reason: String(exception) };
+	}
 }
 
 export class SnapshotManager extends ComfyDialog {
@@ -151,8 +164,12 @@ export class SnapshotManager extends ComfyDialog {
 		}
 	}
 
+	// Shows the list as the server has it now. When the list cannot be read, the page keeps what it shows, and the reason is returned.
 	async invalidateControl() {
-		const items = (await getSnapshotList()).items;
+		const { items, reason } = await getSnapshotList();
+		if(reason) {
+			return reason;
+		}
 		this.clear();
 		this.data = items;
 
@@ -164,18 +181,8 @@ export class SnapshotManager extends ComfyDialog {
 		await this.createBottomControls();
 	}
 
-	updateMessage(msg, btn_id) {
+	updateMessage(msg) {
 		this.message_box.innerHTML = msg;
-		if(btn_id) {
-			const rebootButton = document.getElementById(btn_id);
-			const self = this;
-			rebootButton.onclick = async function() {
-				if(await rebootAPI()) {
-					self.close();
-					self.manager_dialog.close();
-				}
-			};
-		}
 	}
 
 	async createGrid(models_json) {
@@ -312,12 +319,16 @@ export class SnapshotManager extends ComfyDialog {
 	async show() {
 		this.element.style.display = "flex";
 		this.element.style.zIndex = 1099;
-		try {
-			await this.invalidateControl();
-		}
-		catch(exception) {
+		const reason = await this.invalidateControl();
+		if(reason) {
 			this.close();
-			show_message({ kind: "error", title: "Snapshot list not loaded", detail: String(exception) });
+			show_message({ kind: "error", title: "Snapshot list not loaded", detail: reason });
 		}
+	}
+
+	// An action was done and the list cannot be read as the action left it. A list that is out of date does not stay open.
+	doneWithoutList(title, reason, lists) {
+		this.close();
+		show_message({ kind: "warning", title, text: "The list of snapshots could not be read again, so the Snapshot Manager was closed.", lists, detail: reason });
 	}
 }

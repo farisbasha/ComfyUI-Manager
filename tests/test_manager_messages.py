@@ -160,11 +160,29 @@ def test_close_and_the_x_of_the_frame_take_the_message_away(page):
     assert page.locator(MESSAGE).count() == 0
 
 
-def test_a_snapshot_list_that_cannot_be_read_opens_no_empty_snapshot_manager(page):
+NOT_REACHED = "TypeError: Failed to fetch"
+ERROR_OF_THE_SERVER = "500 Internal Server Error\n\nServer got itself in trouble"
+LIST_NOT_READ = [pytest.param(NOT_REACHED, id="the server is not reached"), pytest.param(ERROR_OF_THE_SERVER, id="the server answers with an error")]
+
+
+def snapshot_list_cannot_be_read(page, reason):
+    page.evaluate("""([reason, reached]) => {
+        if(!reached) {
+            (window.failing ??= []).push('/snapshot/getlist');
+        }
+        else {
+            (window.answers ??= {})['/snapshot/getlist'] = reason;
+            (window.statuses ??= {})['/snapshot/getlist'] = 500;
+            (window.contentTypes ??= {})['/snapshot/getlist'] = 'text/plain';
+        }
+    }""", [reason, reason != NOT_REACHED])
+
+
+@pytest.mark.parametrize("reason", LIST_NOT_READ)
+def test_a_snapshot_list_that_cannot_be_read_opens_no_empty_snapshot_manager(page, reason):
+    page.evaluate("() => { window.requested = []; window.answers = {}; }")
+    snapshot_list_cannot_be_read(page, reason)
     page.evaluate("""async (module) => {
-        window.requested = [];
-        window.answers = {};
-        window.failing = ['/snapshot/getlist'];
         const { SnapshotManager } = await import(module);
         SnapshotManager.instance = new SnapshotManager(null, null);
         await SnapshotManager.instance.show();
@@ -172,7 +190,7 @@ def test_a_snapshot_list_that_cannot_be_read_opens_no_empty_snapshot_manager(pag
 
     box = message(page, "Snapshot list not loaded")
     assert kind_of(box) == "error"
-    assert "Failed to fetch" in box.locator(".cm-message-detail").inner_text()
+    assert box.locator(".cm-message-detail pre").inner_text() == reason
     assert not page.locator("#snapshot-manager-dialog").is_visible()
 
 
@@ -322,6 +340,12 @@ SNAPSHOT_LIST = {"/snapshot/getlist": {"json": {"items": [SNAPSHOT]}}}
 RESTORE = SNAPSHOTS % (".snapshot-restore-btn", ".snapshot-restore-btn")
 REMOVE = SNAPSHOTS % (".snapshot-remove-btn", ".snapshot-remove-btn")
 SAVE = SNAPSHOTS % (".snapshot-footer button", ".snapshot-footer button")
+SAVE_WITHOUT_LIST = OPEN_SNAPSHOTS + """
+    await until(() => document.querySelector('.snapshot-footer button'));
+    failing.push('/snapshot/getlist');
+    document.querySelector('.snapshot-footer button').click();
+"""
+LIST_CLOSED = "The list of snapshots could not be read again, so the Snapshot Manager was closed."
 REFUSED = {"status": 400, "text": "Invalid target", "contentType": "text/plain"}
 CLONE_FAILED = "fatal: could not read Username for 'https://example.test': No such device or address"
 CHECK_THE_ADDRESS = "If git asks for a login, check the address: the repository does not exist or is private."
@@ -474,6 +498,9 @@ MESSAGES = [
     Message("restore-unanswered", ("snapshot.js", '{ kind: "error", title: "Snapshot not restored", lists: [{ items: [{ name: target, reason: String'),
             "Restore of a snapshot, and no answer comes", RESTORE, "error", "Snapshot not restored", (SNAPSHOT, "Failed to fetch"),
             answers={**SNAPSHOT_LIST, "/snapshot/restore": {"fails": True}}),
+    Message("restore-scheduled", ("snapshot.js", '{ kind: "done", title: "Snapshot restore scheduled"'), "Restore of a snapshot, accepted",
+            RESTORE, "done", "Snapshot restore scheduled", ("The snapshot is restored when ComfyUI starts again.", SNAPSHOT), restart=True,
+            answers={**SNAPSHOT_LIST, "/snapshot/restore": {}}),
     Message("remove-refused", ("snapshot.js", '{ kind: "error", title: "Snapshot not removed", lists: [{ items: [{ name: target, reason: await'),
             "Remove of a snapshot, and the server refuses it", REMOVE, "error", "Snapshot not removed", (SNAPSHOT, "Invalid target"),
             answers={**SNAPSHOT_LIST, "/snapshot/remove": REFUSED}),
@@ -483,6 +510,9 @@ MESSAGES = [
     Message("backup-failed", ("snapshot.js", '{ kind: "error", title: "Snapshot not saved"'), "Save snapshot, and the server cannot write it",
             SAVE, "error", "Snapshot not saved", ("Permission denied",),
             answers={**SNAPSHOT_LIST, "/snapshot/save": {"status": 400, "text": "Permission denied", "contentType": "text/plain"}}),
+    Message("saved-without-list", ("snapshot.js", '{ kind: "warning", title, text: "The list of snapshots could not be read again'),
+            "Save snapshot or Remove of a snapshot, done, and the list cannot be read after it", SAVE_WITHOUT_LIST, "warning", "Snapshot saved",
+            (LIST_CLOSED, "Failed to fetch"), answers={**SNAPSHOT_LIST, "/snapshot/save": {}}),
     Message("snapshot-list-failed", ("snapshot.js", '{ kind: "error", title: "Snapshot list not loaded"'), "the Snapshot Manager opens, and the list of snapshots cannot be read",
             OPEN_SNAPSHOTS, "error", "Snapshot list not loaded", ("Failed to fetch",), answers={"/snapshot/getlist": {"fails": True}}),
 ]
@@ -723,14 +753,85 @@ def test_a_save_that_fails_after_a_refresh_that_failed_says_the_snapshot_is_not_
     page.get_by_text("Current snapshot saved.").wait_for()
     page.evaluate("window.failing = ['/snapshot/remove', '/snapshot/getlist']")
     page.locator(".snapshot-remove-btn").click()
-    page.wait_for_function("document.querySelector('#cm-message-dialog h2')?.innerText.trim() == 'Snapshot not removed' && errors.length == 1")
+    message(page, "Snapshot not removed")
     page.evaluate("window.failing.push('/snapshot/save')")
     save.click()
 
-    page.wait_for_function("document.querySelector('#cm-message-dialog h2')?.innerText.trim() == 'Snapshot not saved'", timeout=5000)
-    assert "Failed to fetch" in page.locator(MESSAGE).locator(".cm-message-body").inner_text()
+    assert "Failed to fetch" in message(page, "Snapshot not saved").locator(".cm-message-body").inner_text()
     assert page.locator("#custom-download-message").inner_text().strip() == ""
-    assert page.evaluate("errors") == ["TypeError: Failed to fetch"]
+    page.wait_for_timeout(200)
+    assert page.evaluate("errors") == []
+
+
+def click_in_the_snapshot_manager_whose_list_cannot_be_read_again(page, button, reason, refused=None):
+    open_snapshots(page)
+    clicked = page.get_by_role("button", name=button, exact=True)
+    clicked.wait_for()
+    if refused:
+        page.evaluate("(route) => { window.answers[route] = 'Permission denied'; window.statuses = {[route]: 400}; window.contentTypes = {[route]: 'text/plain'}; }", refused)
+    snapshot_list_cannot_be_read(page, reason)
+    clicked.click()
+
+
+def snapshot_manager_with_the_list_it_had(page):
+    page.wait_for_timeout(200)
+    return page.evaluate("errors") == [] and page.locator("#snapshot-manager-dialog").is_visible() and page.locator(".snapshot-remove-btn").count() == 1
+
+
+@pytest.mark.parametrize("button, title, rows", [("Save snapshot", "Snapshot saved", []), ("Remove", "Snapshot removed", [[SNAPSHOT]])])
+@pytest.mark.parametrize("reason", LIST_NOT_READ)
+def test_a_save_or_a_removal_whose_list_cannot_be_read_again_says_that_it_was_done_and_closes_the_snapshot_manager(page, button, title, rows, reason):
+    click_in_the_snapshot_manager_whose_list_cannot_be_read_again(page, button, reason)
+
+    box = message(page, title)
+    assert kind_of(box) == "warning"
+    assert box.locator(".cm-message-body p").all_inner_texts() == [LIST_CLOSED]
+    assert items_of(box) == rows
+    assert box.locator(".cm-message-detail pre").inner_text() == reason
+    assert box.locator(".cm-message-footer button").all_inner_texts() == ["Close"]
+    assert not page.locator("#snapshot-manager-dialog").is_visible()
+    page.wait_for_timeout(200)
+    assert page.evaluate("errors") == []
+
+
+@pytest.mark.parametrize("reason", [None, *LIST_NOT_READ])
+def test_a_restore_that_is_scheduled_asks_for_the_restart_in_its_message_and_keeps_the_list(page, reason):
+    if reason:
+        click_in_the_snapshot_manager_whose_list_cannot_be_read_again(page, "Restore", reason)
+    else:
+        open_snapshots(page)
+        page.get_by_role("button", name="Restore", exact=True).click()
+
+    box = message(page, "Snapshot restore scheduled")
+    assert kind_of(box) == "done"
+    assert items_of(box) == [[SNAPSHOT]]
+    assert box.locator(".cm-message-restart").inner_text() == "Restart ComfyUI to restore it."
+    assert [name.strip() for name in box.locator(".cm-message-footer button").all_inner_texts()] == ["Close", "Restart"]
+    assert page.locator("#snapshot-manager-dialog button").filter(has_text=re.compile("restart", re.IGNORECASE)).count() == 0
+    assert snapshot_manager_with_the_list_it_had(page)
+    restart_and_confirm(page, box)
+
+
+def test_restart_of_a_scheduled_restore_on_comfy_desktop_closes_the_message_and_the_menu(page):
+    open_menu(page, electron=True)
+    page.evaluate("(snapshot) => { window.answers['/snapshot/getlist'] = {items: [snapshot]}; }", SNAPSHOT)
+    page.get_by_role("button", name="Snapshot Manager", exact=True).click()
+    page.get_by_role("button", name="Restore", exact=True).click()
+
+    message(page, "Snapshot restore scheduled").get_by_role("button", name=re.compile("^restart$", re.IGNORECASE)).click()
+    page.wait_for_function("window.restarts == 1")
+    assert page.evaluate("errors") == []
+    assert page.locator(MESSAGE).count() == 0
+    page.locator("#cm-manager-dialog").wait_for(state="hidden")
+
+
+@pytest.mark.parametrize("button, route, title", [("Remove", "/snapshot/remove", "Snapshot not removed"), ("Restore", "/snapshot/restore", "Snapshot not restored")])
+@pytest.mark.parametrize("reason", LIST_NOT_READ)
+def test_an_action_that_failed_shows_its_own_reason_when_the_list_cannot_be_read_again(page, button, route, title, reason):
+    click_in_the_snapshot_manager_whose_list_cannot_be_read_again(page, button, reason, refused=route)
+
+    assert items_of(message(page, title)) == [[SNAPSHOT, "Permission denied"]]
+    assert snapshot_manager_with_the_list_it_had(page)
 
 
 MENU = {route: {"json": answer} for route, answer in ANSWERS.items()}
